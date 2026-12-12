@@ -219,6 +219,27 @@ class ApiTestCase(unittest.TestCase):
         )
         self.assertEqual(deactivate.status_code, 200)
 
+    def test_serverless_database_path_fallback_and_home_page(self):
+        original_db_path = os.environ.pop("DATABASE_PATH", None)
+        original_vercel = os.environ.get("VERCEL")
+        try:
+            os.environ["VERCEL"] = "1"
+            os.environ["DATABASE_PATH"] = "   "
+            resolved = application.default_database_path()
+            self.assertEqual(resolved.parent, application.Path(tempfile.gettempdir()))
+            self.assertEqual(resolved.name, "disaster_coordination.db")
+        finally:
+            if original_db_path is not None:
+                os.environ["DATABASE_PATH"] = original_db_path
+            if original_vercel is None:
+                os.environ.pop("VERCEL", None)
+            else:
+                os.environ["VERCEL"] = original_vercel
+
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn(b'/static/icon.svg', home.data)
+
 
 if __name__ == "__main__":
     unittest.main()

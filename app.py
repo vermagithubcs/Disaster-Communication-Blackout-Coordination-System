@@ -2,6 +2,7 @@ import os
 import secrets
 import sqlite3
 import sys
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -12,7 +13,23 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DATABASE = Path(os.environ.get("DATABASE_PATH", BASE_DIR / "disaster_coordination.db"))
+
+
+def default_database_path():
+    configured = os.environ.get("DATABASE_PATH", "").strip()
+    if configured:
+        return Path(configured)
+    if (
+        os.environ.get("VERCEL")
+        or os.environ.get("NOW_REGION")
+        or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+        or not os.access(BASE_DIR, os.W_OK)
+    ):
+        return Path(tempfile.gettempdir()) / "disaster_coordination.db"
+    return BASE_DIR / "disaster_coordination.db"
+
+
+DATABASE = default_database_path()
 INCIDENT_CATEGORIES = {"fire", "flood", "earthquake", "storm", "medical", "infrastructure", "other"}
 SEVERITIES = {"low", "moderate", "high", "critical"}
 REQUEST_CATEGORIES = {"food", "water", "shelter", "medical"}
@@ -253,6 +270,8 @@ def get_requests():
 
 @app.before_request
 def open_database():
+    if request.endpoint == "static":
+        return
     g.db = connect_db()
 
 
