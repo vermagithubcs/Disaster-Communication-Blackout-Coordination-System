@@ -143,6 +143,82 @@ class ApiTestCase(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_non_ascii_csrf_boolean_coords_and_email_validation(self):
+        non_ascii_csrf = self.client.post(
+            "/api/auth/login",
+            json={"email": "admin@example.test", "password": "Test-Admin-Password-123"},
+            headers={"X-CSRF-Token": "tokén-non-ascii"},
+        )
+        self.assertEqual(non_ascii_csrf.status_code, 403)
+
+        bad_email = self._post("/api/auth/register", {
+            "name": "Bad Email",
+            "email": "a@b@c.com",
+            "password": "Valid-Password-123",
+        })
+        self.assertEqual(bad_email.status_code, 400)
+
+        self._register_member()
+        bool_coords = self._post("/api/reports", {
+            "client_id": "bool-coord-report",
+            "category": "fire",
+            "severity": "high",
+            "description": "Smoke visible near the substation.",
+            "latitude": True,
+            "longitude": False,
+            "location_text": "Substation",
+        })
+        self.assertEqual(bool_coords.status_code, 400)
+
+    def test_conflict_detection_across_gps_and_non_gps_reports(self):
+        self._register_member("gps@example.test")
+        first = self._post("/api/reports", {
+            "client_id": "gps-report-1",
+            "category": "infrastructure",
+            "severity": "high",
+            "description": "Main water pipe burst near central market.",
+            "latitude": 34.051,
+            "longitude": -118.245,
+            "location_text": "Central Market",
+        })
+        self.assertEqual(first.status_code, 201, first.get_json())
+        self.assertFalse(first.get_json()["report"]["conflict_flag"])
+
+        self._post("/api/auth/logout", {})
+        self.csrf = self._csrf()
+        self._register_member("nogps@example.test")
+        second = self._post("/api/reports", {
+            "client_id": "nogps-report-1",
+            "category": "infrastructure",
+            "severity": "high",
+            "description": "Main water pipe burst near central market.",
+            "location_text": "Central Market",
+        })
+        self.assertEqual(second.status_code, 201, second.get_json())
+        self.assertTrue(second.get_json()["report"]["conflict_flag"])
+        self.assertEqual(second.get_json()["report"]["duplicate_of"], first.get_json()["report"]["id"])
+
+    def test_admin_user_protection_and_self_guard(self):
+        member = self._register_member("helper@example.test")
+        self._post("/api/auth/logout", {})
+        self.csrf = self._csrf()
+        self._login_admin()
+
+        me = self.client.get("/api/auth/me").get_json()["user"]
+        self_edit = self.client.patch(
+            f"/api/admin/users/{me['id']}",
+            json={"role": "user", "is_active": False},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(self_edit.status_code, 400)
+
+        deactivate = self.client.patch(
+            f"/api/admin/users/{member['id']}",
+            json={"role": "user", "is_active": False},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(deactivate.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

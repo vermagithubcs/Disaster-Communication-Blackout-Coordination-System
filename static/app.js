@@ -6,6 +6,7 @@
   const state = { user: null, reports: [], requests: [], users: [], activeUsers: 0, csrf: "", outbox: [], activeView: "overview", toastTimer: null };
   const DB_NAME = "relay-coordination";
   const DB_VERSION = 1;
+  const SNAPSHOT_KEY = "relay-offline-snapshot";
   const CATEGORY_LABELS = {
     fire: "Fire", flood: "Flood", earthquake: "Earthquake", storm: "Storm",
     medical: "Medical", infrastructure: "Infrastructure", other: "Other",
@@ -73,17 +74,53 @@
     render();
   }
 
+  function saveSnapshot() {
+    if (!state.user) return;
+    try {
+      localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({
+        user: state.user,
+        reports: state.reports,
+        requests: state.requests,
+        users: state.users,
+        activeUsers: state.activeUsers,
+      }));
+    } catch (_error) {}
+  }
+
+  function loadSnapshot() {
+    try {
+      const raw = localStorage.getItem(SNAPSHOT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.user || !Array.isArray(parsed.reports) || !Array.isArray(parsed.requests)) return null;
+      return parsed;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function clearSnapshot() {
+    try { localStorage.removeItem(SNAPSHOT_KEY); } catch (_error) {}
+  }
+
   async function refreshCsrf() {
-    const response = await fetch("/api/auth/csrf", { credentials: "same-origin", cache: "no-store" });
+    let response;
+    try {
+      response = await fetch("/api/auth/csrf", { credentials: "same-origin", cache: "no-store" });
+    } catch (error) {
+      error.networkError = true;
+      throw error;
+    }
     const body = await response.json();
     if (!response.ok || !body.csrf_token) throw new Error("Could not start a secure session. Please refresh the page.");
     state.csrf = body.csrf_token;
   }
 
   async function api(path, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
     const headers = new Headers(options.headers || {});
     if (options.body !== undefined) headers.set("Content-Type", "application/json");
-    if (["POST", "PUT", "PATCH", "DELETE"].includes((options.method || "GET").toUpperCase())) {
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
       if (!state.csrf) await refreshCsrf();
       headers.set("X-CSRF-Token", state.csrf);
     }
@@ -93,6 +130,13 @@
     } catch (error) {
       error.networkError = true;
       throw error;
+    }
+    if (response.status === 403 && !options._csrfRetried && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+      const previousCsrf = state.csrf;
+      try { await refreshCsrf(); } catch (_error) {}
+      if (state.csrf && state.csrf !== previousCsrf) {
+        return api(path, { ...options, _csrfRetried: true });
+      }
     }
     let body;
     try { body = await response.json(); } catch (_error) { body = {}; }
@@ -122,7 +166,13 @@
     state.user = user;
     $("#auth-screen").hidden = Boolean(user);
     $("#app-shell").hidden = !user;
-    if (!user) return;
+    if (!user) {
+      state.activeUsers = 0;
+      $$(".admin-only").forEach((item) => { item.hidden = true; });
+      document.body.classList.remove("is-admin");
+      $("#sidebar").classList.remove("open");
+      return;
+    }
     $("#profile-name").textContent = user.name;
     $("#profile-role").textContent = user.role === "admin" ? "Network administrator" : "Community member";
     $("#profile-avatar").textContent = user.name.trim().charAt(0).toUpperCase() || "R";
@@ -137,6 +187,7 @@
     state.requests = body.requests;
     state.users = body.users;
     state.activeUsers = body.active_users;
+    saveSnapshot();
     await refreshOutbox();
     setAuthenticated(state.user);
     render();
@@ -169,6 +220,11 @@
 
   function statusPill(status) {
     return element("span", `pill pill-${status}`, status.replaceAll("_", " "));
+  }
+
+  function timestampMs(value) {
+    const ms = new Date(value).getTime();
+    return Number.isNaN(ms) ? 0 : ms;
   }
 
   function formatDate(value, includeTime = true) {
@@ -239,7 +295,6 @@
 
   function renderStats(reports, requests) {
     const today = new Date();
-    const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
     $("#stat-open-reports").textContent = String(reports.filter((item) => item.status !== "resolved").length);
     $("#stat-open-requests").textContent = String(requests.filter((item) => ["submitted", "accepted"].includes(item.status)).length);
     $("#stat-today").textContent = String(reports.filter((item) => {
@@ -314,7 +369,7 @@
     container.replaceChildren();
     const priority = [...reports].filter((item) => item.status !== "resolved")
       .sort((a, b) => ["critical", "high", "moderate", "low"].indexOf(a.severity) - ["critical", "high", "moderate", "low"].indexOf(b.severity)
-        || new Date(b.created_at) - new Date(a.created_at)).slice(0, 3);
+        || timestampMs(b.created_at) - timestampMs(a.created_at)).slice(0, 3);
     if (!priority.length) return container.appendChild(emptyState("No open incidents", "New community reports will appear here."));
     priority.forEach((report) => {
       const row = element("div", "priority-item");
@@ -346,7 +401,7 @@
   function renderRecent(reports) {
     const tbody = $("#recent-reports");
     tbody.replaceChildren();
-    [...reports].sort((a, b) => new Date(b.created_at) - new Date(a.created_at)).slice(0, 5).forEach((item) => appendReportRow(tbody, item));
+    [...reports].sort((a, b) => timestampMs(b.created_at) - timestampMs(a.created_at)).slice(0, 5).forEach((item) => appendReportRow(tbody, item));
     if (!reports.length) {
       const row = document.createElement("tr");
       const cell = element("td", "empty-state", "No reports yet.");
@@ -365,7 +420,7 @@
       && (!severity || item.severity === severity)
       && (!status || (item.pending ? status === "new" : item.status === status))
       && (!search || `${item.category} ${item.severity} ${item.description} ${safeLocation(item)} ${item.reporter}`.toLowerCase().includes(search)))
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      .sort((a, b) => timestampMs(b.created_at) - timestampMs(a.created_at));
     $("#report-result-count").textContent = `${filtered.length} ${filtered.length === 1 ? "report" : "reports"}`;
     const list = $("#reports-list");
     list.replaceChildren();
@@ -426,7 +481,7 @@
     const filtered = requests.filter((item) => (!category || item.category === category)
       && (!status || item.status === status)
       && (!search || `${item.category} ${item.quantity} ${item.description} ${safeLocation(item)} ${item.requester}`.toLowerCase().includes(search)))
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      .sort((a, b) => timestampMs(b.created_at) - timestampMs(a.created_at));
     const list = $("#requests-list");
     list.replaceChildren();
     if (!filtered.length) return list.appendChild(emptyState("No matching requests", "Assistance needs shared by your community will appear here."));
@@ -525,6 +580,7 @@
     state.requests = body.requests;
     state.users = body.users;
     state.activeUsers = body.active_users;
+    saveSnapshot();
     await refreshOutbox();
     render();
   }
@@ -542,8 +598,11 @@
           await api(endpoint, { method: "POST", body: JSON.stringify(item.payload) });
           await outboxDelete(item.client_id);
         } catch (error) {
-          if (error.networkError || error.status >= 500) break;
-          if (error.status === 401) break;
+          if (error.networkError || error.status >= 500 || error.status === 408 || error.status === 429) break;
+          if (error.status === 401 || error.status === 403) {
+            showToast(error.message, true);
+            break;
+          }
           await outboxDelete(item.client_id);
           showToast(`Could not sync an offline ${item.kind}: ${error.message}`, true);
         }
@@ -624,6 +683,8 @@
     document.body.classList.add("modal-open");
     const form = isReport ? $("#report-form") : $("#request-form");
     form.reset();
+    form.elements.latitude.value = "";
+    form.elements.longitude.value = "";
     $("#location-status").textContent = "Location is optional. You can enter a landmark instead.";
     $("#request-location-status").textContent = "Location is optional. You can enter a landmark instead.";
     (form.querySelector("select") || form.querySelector("textarea")).focus();
@@ -671,7 +732,6 @@
       await submitUpdate("report", payload);
       closeModal();
       switchView("reports");
-      await refreshOutbox();
     } catch (error) {
       setInlineError($("#modal-error"), error.message);
     } finally {
@@ -697,7 +757,6 @@
       await submitUpdate("request", payload);
       closeModal();
       switchView("requests");
-      await refreshOutbox();
     } catch (error) {
       setInlineError($("#modal-error"), error.message);
     } finally {
@@ -735,13 +794,14 @@
     try { await api("/api/auth/logout", { method: "POST", body: "{}" }); } catch (error) {
       if (!error.networkError) showToast(error.message, true);
     }
-    state.user = null;
+    clearSnapshot();
+    state.csrf = "";
     state.reports = [];
     state.requests = [];
     state.users = [];
     $("#login-form").reset();
-    $("#auth-screen").hidden = false;
-    $("#app-shell").hidden = true;
+    $("#register-form").reset();
+    setAuthenticated(null);
     await refreshCsrf().catch(() => {});
   }
 
@@ -781,7 +841,17 @@
     $("#modal-close").addEventListener("click", closeModal);
     $$("[data-close-modal]").forEach((button) => button.addEventListener("click", closeModal));
     $("#modal-backdrop").addEventListener("click", (event) => { if (event.target === $("#modal-backdrop")) closeModal(); });
-    document.addEventListener("keydown", (event) => { if (event.key === "Escape" && !$("#modal-backdrop").hidden) closeModal(); });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (!$("#modal-backdrop").hidden) closeModal();
+      if ($("#sidebar").classList.contains("open")) $("#sidebar").classList.remove("open");
+    });
+    document.addEventListener("click", (event) => {
+      const sidebar = $("#sidebar");
+      if (sidebar.classList.contains("open") && !sidebar.contains(event.target) && !$("#mobile-menu").contains(event.target)) {
+        sidebar.classList.remove("open");
+      }
+    });
     $$("[data-view-link]").forEach((button) => button.addEventListener("click", (event) => {
       event.preventDefault();
       switchView(button.dataset.viewLink);
@@ -818,11 +888,25 @@
         state.user = result.user;
         await loadData();
       } else {
+        clearSnapshot();
         setAuthenticated(null);
       }
     } catch (error) {
-      setAuthenticated(null);
-      setInlineError($("#auth-error"), error.message);
+      const snapshot = (error.networkError || !navigator.onLine) ? loadSnapshot() : null;
+      if (snapshot) {
+        state.user = snapshot.user;
+        state.reports = snapshot.reports;
+        state.requests = snapshot.requests;
+        state.users = snapshot.users || [];
+        state.activeUsers = snapshot.activeUsers || 0;
+        await refreshOutbox();
+        setAuthenticated(state.user);
+        render();
+        showToast("Working offline. Showing cached updates.");
+      } else {
+        setAuthenticated(null);
+        setInlineError($("#auth-error"), error.message);
+      }
     }
     if (navigator.onLine && state.user) syncOutbox();
   }

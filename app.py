@@ -102,6 +102,7 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_requests_created ON assistance_requests(created_at DESC);
             """
         )
+        db.execute("BEGIN IMMEDIATE")
         admin_count = db.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
         if not admin_count:
             admin_email = os.environ.get("ADMIN_EMAIL", "admin@disaster.local").strip().lower()
@@ -203,6 +204,8 @@ def valid_location(data):
     longitude = data.get("longitude")
     if latitude in (None, "") and longitude in (None, ""):
         return None, None
+    if isinstance(latitude, bool) or isinstance(longitude, bool):
+        raise ValueError("Location coordinates must be valid numbers.")
     try:
         latitude, longitude = float(latitude), float(longitude)
     except (TypeError, ValueError):
@@ -258,7 +261,11 @@ def protect_api_mutations():
     if request.path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         expected = session.get("csrf_token")
         supplied = request.headers.get("X-CSRF-Token", "")
-        if not expected or not secrets.compare_digest(expected, supplied):
+        if (
+            not expected
+            or not isinstance(supplied, str)
+            or not secrets.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))
+        ):
             return api_error("Your security token expired. Refresh and try again.", 403)
 
 
@@ -309,7 +316,7 @@ def register():
         name = valid_text(data.get("name"), "Name", 80)
         email = valid_text(data.get("email"), "Email", 254).lower()
         password = valid_text(data.get("password"), "Password", 128, 10)
-        if "@" not in email or email.startswith("@") or email.endswith("@"):
+        if email.count("@") != 1 or email.startswith("@") or email.endswith("@") or any(ch.isspace() for ch in email):
             return api_error("Enter a valid email address.")
         if not any(char.isalpha() for char in password) or not any(char.isdigit() for char in password):
             return api_error("Password must contain at least one letter and one number.")
@@ -413,38 +420,47 @@ def create_report():
         ).fetchone()
         return jsonify({"report": serialize_report(row), "duplicate_submission": True}), 200
     created_at = utc_now()
-    possible_duplicate = None
+    cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
     if latitude is not None:
         possible_duplicate = g.db.execute(
             """SELECT id FROM reports
-            WHERE category = ? AND latitude IS NOT NULL AND created_at >= ?
+            WHERE category = ? AND created_at >= ?
               AND (
-                (ABS(latitude - ?) < 0.001 AND ABS(longitude - ?) < 0.001)
+                (latitude IS NOT NULL AND ABS(latitude - ?) < 0.001 AND ABS(longitude - ?) < 0.001)
                 OR (lower(trim(description)) = lower(?) AND lower(trim(location_text)) = lower(?))
               )
             ORDER BY created_at DESC LIMIT 1""",
-            (category, (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(),
-             latitude, longitude, description, location_text),
+            (category, cutoff_24h, latitude, longitude, description, location_text),
         ).fetchone()
     else:
         possible_duplicate = g.db.execute(
             """SELECT id FROM reports
-            WHERE category = ? AND latitude IS NULL AND created_at >= ?
+            WHERE category = ? AND created_at >= ?
               AND lower(trim(description)) = lower(?) AND lower(trim(location_text)) = lower(?)
             ORDER BY created_at DESC LIMIT 1""",
-            (category, (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(),
-             description, location_text),
+            (category, cutoff_24h, description, location_text),
         ).fetchone()
-    cursor = g.db.execute(
-        """INSERT INTO reports
-        (client_id, user_id, category, severity, description, latitude, longitude, location_text,
-         client_created_at, created_at, conflict_flag, duplicate_of)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (client_id, g.user["id"], category, severity, description, latitude, longitude,
-         location_text, client_created_at, created_at, int(possible_duplicate is not None),
-         possible_duplicate["id"] if possible_duplicate else None),
-    )
-    g.db.commit()
+    try:
+        cursor = g.db.execute(
+            """INSERT INTO reports
+            (client_id, user_id, category, severity, description, latitude, longitude, location_text,
+             client_created_at, created_at, conflict_flag, duplicate_of)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (client_id, g.user["id"], category, severity, description, latitude, longitude,
+             location_text, client_created_at, created_at, int(possible_duplicate is not None),
+             possible_duplicate["id"] if possible_duplicate else None),
+        )
+        g.db.commit()
+    except sqlite3.IntegrityError:
+        g.db.rollback()
+        row = g.db.execute(
+            """SELECT r.*, u.name AS reporter FROM reports r JOIN users u ON u.id = r.user_id
+            WHERE r.user_id = ? AND r.client_id = ?""",
+            (g.user["id"], client_id),
+        ).fetchone()
+        if row:
+            return jsonify({"report": serialize_report(row), "duplicate_submission": True}), 200
+        raise
     row = g.db.execute(
         "SELECT r.*, u.name AS reporter FROM reports r JOIN users u ON u.id = r.user_id WHERE r.id = ?",
         (cursor.lastrowid,),
@@ -479,13 +495,24 @@ def create_assistance_request():
             JOIN users u ON u.id = a.user_id WHERE a.id = ?""", (existing["id"],)
         ).fetchone()
         return jsonify({"request": serialize_request(row), "duplicate_submission": True}), 200
-    cursor = g.db.execute(
-        """INSERT INTO assistance_requests
-        (client_id, user_id, category, quantity, description, latitude, longitude, location_text, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (client_id, g.user["id"], category, quantity, description, latitude, longitude, location_text, utc_now()),
-    )
-    g.db.commit()
+    try:
+        cursor = g.db.execute(
+            """INSERT INTO assistance_requests
+            (client_id, user_id, category, quantity, description, latitude, longitude, location_text, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (client_id, g.user["id"], category, quantity, description, latitude, longitude, location_text, utc_now()),
+        )
+        g.db.commit()
+    except sqlite3.IntegrityError:
+        g.db.rollback()
+        row = g.db.execute(
+            """SELECT a.*, u.name AS requester FROM assistance_requests a
+            JOIN users u ON u.id = a.user_id WHERE a.user_id = ? AND a.client_id = ?""",
+            (g.user["id"], client_id),
+        ).fetchone()
+        if row:
+            return jsonify({"request": serialize_request(row), "duplicate_submission": True}), 200
+        raise
     row = g.db.execute(
         """SELECT a.*, u.name AS requester FROM assistance_requests a
         JOIN users u ON u.id = a.user_id WHERE a.id = ?""", (cursor.lastrowid,)
@@ -537,22 +564,14 @@ def update_user(user_id):
     is_active = data.get("is_active")
     if not isinstance(role, str) or role not in {"user", "admin"} or not isinstance(is_active, bool):
         return api_error("A valid role and active state are required.")
-    target = g.db.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+    target = g.db.execute("SELECT id, role, is_active FROM users WHERE id = ?", (user_id,)).fetchone()
     if not target:
         return api_error("User not found.", 404)
-    if role == "user" and is_active:
+    if target["role"] == "admin" and target["is_active"] and (role != "admin" or not is_active):
         active_admins = g.db.execute(
             "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1"
         ).fetchone()[0]
-        target_role = g.db.execute("SELECT role FROM users WHERE id = ?", (user_id,)).fetchone()["role"]
-        if target_role == "admin" and active_admins <= 1:
-            return api_error("At least one active administrator must remain.", 400)
-    if not is_active:
-        target_role = g.db.execute("SELECT role FROM users WHERE id = ?", (user_id,)).fetchone()["role"]
-        active_admins = g.db.execute(
-            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1"
-        ).fetchone()[0]
-        if target_role == "admin" and active_admins <= 1:
+        if active_admins <= 1:
             return api_error("At least one active administrator must remain.", 400)
     g.db.execute("UPDATE users SET role = ?, is_active = ? WHERE id = ?", (role, int(is_active), user_id))
     g.db.commit()

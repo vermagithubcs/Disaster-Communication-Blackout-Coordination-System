@@ -1,7 +1,7 @@
 "use strict";
 
-const CACHE_NAME = "relay-shell-v1";
-const APP_SHELL = ["/", "/static/styles.css", "/static/app.js", "/static/manifest.json"];
+const CACHE_NAME = "relay-shell-v2";
+const APP_SHELL = ["/", "/static/styles.css", "/static/app.js", "/static/manifest.json", "/static/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting()));
@@ -20,7 +20,10 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
   if (event.request.mode === "navigate") {
     event.respondWith(fetch(event.request).then((response) => {
-      if (response.ok) caches.open(CACHE_NAME).then((cache) => cache.put("/", response.clone()));
+      if (response.ok) {
+        const copy = response.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
+      }
       return response;
     }).catch(async () => (await caches.match("/")) || Response.error()));
     return;
@@ -28,9 +31,17 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(caches.match(event.request).then((cached) => cached || fetch(event.request)));
 });
 
+let swSyncing = false;
+
 async function syncOutbox() {
+  if (swSyncing) return;
+  swSyncing = true;
   const database = await new Promise((resolve, reject) => {
     const request = indexedDB.open("relay-coordination", 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains("outbox")) db.createObjectStore("outbox", { keyPath: "client_id" });
+    };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
@@ -57,19 +68,25 @@ async function syncOutbox() {
     const items = (await readItems()).filter((item) => item.user_id === userBody.user.id);
     for (const item of items) {
       const endpoint = item.kind === "report" ? "/api/reports" : "/api/requests";
-      const response = await fetch(endpoint, {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": tokenBody.csrf_token },
-        body: JSON.stringify(item.payload),
-      });
-      if (response.status >= 500 || response.status === 401 || response.status === 403) break;
+      let response;
+      try {
+        response = await fetch(endpoint, {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": tokenBody.csrf_token },
+          body: JSON.stringify(item.payload),
+        });
+      } catch (_error) {
+        break;
+      }
+      if (response.status >= 500 || [401, 403, 408, 429].includes(response.status)) break;
       if (response.ok || response.status >= 400) await removeItem(item.client_id);
     }
     const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     clients.forEach((client) => client.postMessage({ type: "OUTBOX_SYNCED" }));
   } finally {
+    swSyncing = false;
     database.close();
   }
 }
